@@ -402,7 +402,8 @@ export default function ProductVariantSelector({
     ? Math.round(extraKitoLiftM * kitoChainPricing.sellingPricePerMeterHT * 100) / 100
     : 0;
   const selectedShippingMode = selectedVariant?.shippingMode ?? productShippingMode;
-  const stockmanQuoteOnly = isStockman && ((!selectedShippingMode || selectedShippingMode === "QUOTE") || availability.status !== "known" || (availability.stock ?? 0) <= 0);
+  const stockmanQuoteOnly = selectedVariant?.collectiveStockmanQuoteOnly === true ||
+    isStockman && ((!selectedShippingMode || selectedShippingMode === "QUOTE") || availability.status !== "known" || (availability.stock ?? 0) <= 0);
   const displayedPriceHT = (selectedVariant?.priceHT || 0) + kitoChainSupplementHT;
   const cartTechnicalLines = needsDynamicKitoLift && effectiveKitoLiftM !== null
     ? [...variantTechnicalLines, { label: "Hauteur de levage", value: `${effectiveKitoLiftM} m` }]
@@ -589,6 +590,9 @@ export default function ProductVariantSelector({
             </div>
           ) : null}
 
+          {selectedVariant?.stockmanTechnicalSheets?.length ? <ul aria-label="Fiches techniques de la variante" className="mt-4 space-y-1 text-sm">
+            {selectedVariant.stockmanTechnicalSheets.map(doc => <li key={doc.url}><a className="underline" href={doc.url} target="_blank" rel="noreferrer">{doc.name}</a></li>)}
+          </ul> : null}
           <div className="mt-7 rounded-[1.75rem] bg-white pt-3">
           <div className="rounded-[1.75rem] bg-slate-950 p-5 text-white">
             <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-end">

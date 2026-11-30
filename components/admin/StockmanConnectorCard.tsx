@@ -6,10 +6,11 @@ import type { StockmanConnectionStatus, StockmanProduct, StockmanSessionHealth, 
 
 const DEMO_URL = "https://www.stockman.fr/fr/coins-roulants-et-rouleurs--3/rouleurs-avec-galets--85/--1/rouleur-avec-galets-pivotants-1000-kg--SC%20N.aspx?langue=FR&src=int";
 
-function connectorEndpoint(action: "auth" | "test") {
+function connectorEndpoint(action: "auth" | "test", verify = false) {
   const scenario = new URLSearchParams(window.location.search).get("stockman-qa");
   const path = `/api/admin/suppliers/stockman/${action}`;
-  return scenario ? `${path}?stockman-qa=${encodeURIComponent(scenario)}` : path;
+  if (scenario) return `${path}?stockman-qa=${encodeURIComponent(scenario)}`;
+  return verify ? `${path}?verify=1` : path;
 }
 
 export default function StockmanConnectorCard({ status }: { status: StockmanConnectionStatus }) {
@@ -47,13 +48,14 @@ export default function StockmanConnectorCard({ status }: { status: StockmanConn
   const sessionExpired = sessionHealth?.state === "expired" && !sessionReady;
   const canTestReference = sessionReady || persistentSessionReady;
 
-  async function refreshSessionHealth() {
+  async function refreshSessionHealth(verify = false) {
     setCheckingSession(true);
     try {
-      const response = await fetch(connectorEndpoint("auth"), { cache: "no-store" });
+      const response = await fetch(connectorEndpoint("auth", verify), { cache: "no-store" });
       const payload = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(payload.message || "Vérification de la session impossible.");
       setSessionHealth(payload);
+      if (verify && !payload.valid) setProduct(null);
     } catch (error) {
       setSessionHealth({
         state: "expired",
@@ -205,7 +207,7 @@ export default function StockmanConnectorCard({ status }: { status: StockmanConn
               <div>
                 <strong className="text-slate-900">{status.authFile}</strong> · {sessionHealth?.message || status.message}
               </div>
-              <button type="button" onClick={() => void refreshSessionHealth()} disabled={checkingSession || authBusy} className="inline-flex shrink-0 items-center justify-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-[10px] font-black text-slate-700 disabled:opacity-50">
+              <button type="button" onClick={() => void refreshSessionHealth(true)} disabled={checkingSession || authBusy} className="inline-flex shrink-0 items-center justify-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-[10px] font-black text-slate-700 disabled:opacity-50">
                 <RefreshCw size={13} className={checkingSession ? "animate-spin" : ""} /> Vérifier
               </button>
             </div>

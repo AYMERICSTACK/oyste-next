@@ -10,6 +10,8 @@ export type CatalogueFeature = {
 };
 
 export type CatalogueVariant = {
+  collectiveStockmanQuoteOnly?: boolean;
+  stockmanTechnicalSheets?: Array<{ name: string; url: string }>;
   mediaImages?: string[];
   id: string;
   code: string;

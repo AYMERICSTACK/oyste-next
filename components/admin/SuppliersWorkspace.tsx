@@ -1,5 +1,8 @@
 "use client";
 import StockmanGlobalImportCard from "@/components/admin/StockmanGlobalImportCard";
+import StockmanSyncControlCard from "@/components/admin/StockmanSyncControlCard";
+import StockmanAdminBatchCard from "@/components/admin/StockmanAdminBatchCard";
+import StockmanDraftEnrichmentCard from "@/components/admin/StockmanDraftEnrichmentCard";
 
 import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
@@ -403,12 +406,15 @@ export default function SuppliersWorkspace({
           <div className="space-y-5">
             <StockmanCatalogDiscoveryCard enabled={stockmanStatus.configured} />
             <StockmanGlobalImportCard />
+            <StockmanAdminBatchCard />
+            <StockmanDraftEnrichmentCard />
           </div>
         ) : null}
 
         {isStockman && tab === "sync" ? (
           <div className="space-y-5">
             <StockmanWatchCard onOpenDiscovery={() => setTab("import")} />
+            <StockmanSyncControlCard />
             <StockmanBulkSyncCard enabled={stockmanStatus.configured} />
           </div>
         ) : null}

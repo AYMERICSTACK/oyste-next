@@ -1,6 +1,6 @@
 import { applyStockmanSalePricesToCatalogue } from "./stockman-detail-prices";
 import { isHistoricalStockmanShipping, stockmanShippingMode } from "@/lib/suppliers/stockman/order-policy";
-import { stockmanSource, stockmanStockUnknown, stockmanPriceUnknown, isBlockedStockmanReference } from "@/lib/suppliers/stockman/order-policy";
+import { collectiveStockmanRequiresQuote, isCollectiveStockmanImport, stockmanSource, stockmanStockUnknown, stockmanPriceUnknown, isBlockedStockmanReference } from "@/lib/suppliers/stockman/order-policy";
 import { getStockmanCategoryProducts } from "./stockman-category-products";
 import { applyProductPresentation, productPresentationSchema } from "./product-presentation";
 import "server-only";
@@ -101,6 +101,15 @@ function mapFeature(feature: {
 function mapVariant(
   variant: DatabaseProduct["variants"][number],
 ): CatalogueVariant {
+  const collected = stockmanSource(variant.sourceData);
+  const stockmanTechnicalSheets = isCollectiveStockmanImport(variant.sourceData) && Array.isArray(collected.documents)
+    ? collected.documents.flatMap(item => {
+      const doc = asRecord(item);
+      if (doc.type !== "TECHNICAL_SHEET" || typeof doc.name !== "string" || typeof doc.url !== "string") return [];
+      const url = URL.parse(doc.url);
+      return url?.protocol === "https:" && ["stockman.fr","www.stockman.fr"].includes(url.hostname) && !url.username && !url.password &&
+        /\.pdf$/i.test(url.pathname) && !/tarif|pricelist|price.list|tariff/i.test(url.pathname) ? [{ name:doc.name, url:doc.url }] : [];
+    }) : undefined;
   return {
     id: variant.id,
     code: variant.code,
@@ -117,6 +126,8 @@ function mapVariant(
     shippingMode: variant.shippingMode ?? undefined,
     imageRef: variant.imageReference || "",
     mediaImages: asRecord(variant.sourceData).v297 ? (Array.isArray(stockmanSource(variant.sourceData).images) ? (stockmanSource(variant.sourceData).images as unknown[]).filter((url): url is string => typeof url === "string" && /^https:\/\/(?:www\.)?stockman\.fr\//i.test(url)) : []) : undefined,
+    collectiveStockmanQuoteOnly: isCollectiveStockmanImport(variant.sourceData) ? collectiveStockmanRequiresQuote(variant.sourceData, variant.shippingMode) : undefined,
+    stockmanTechnicalSheets,
     features: variant.features.map(mapFeature),
     options: asStringRecord(variant.options),
   };

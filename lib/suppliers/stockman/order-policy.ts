@@ -47,6 +47,20 @@ export function isStockmanSupplier(value: unknown): boolean {
   return typeof value === "string" && value.trim().toUpperCase() === "STOCKMAN";
 }
 
+export function isCollectiveStockmanImport(value: unknown): boolean {
+  if (!value || typeof value !== "object" || !("v297" in value)) return false;
+  const audit = value.v297;
+  return Boolean(audit && typeof audit === "object" && "runId" in audit && typeof audit.runId === "string");
+}
+
+export function collectiveStockmanRequiresQuote(sourceData: unknown, mode: unknown, quantity = 1, now = Date.now()): boolean {
+  const { stock, stockReadAt } = stockmanSource(sourceData);
+  const readAt = typeof stockReadAt === "string" ? Date.parse(stockReadAt) : NaN;
+  return stockmanShippingMode(sourceData, mode) === "QUOTE" || stockmanStockUnknown(sourceData) ||
+    typeof stock !== "number" || !Number.isSafeInteger(stock) || stock < quantity ||
+    !Number.isFinite(readAt) || readAt > now || now - readAt >= 86_400_000;
+}
+
 export function stockmanShippingMode(sourceData: unknown, mode: unknown, historical = false): "INCLUDED" | "MESSAGERIE" | "AFFRETEMENT" | "QUOTE" {
   if (mode === "MESSAGERIE" || mode === "AFFRETEMENT") return mode;
   return stockmanFreightValidated(sourceData, mode) || (historical && mode === "INCLUDED") ? "INCLUDED" : "QUOTE";

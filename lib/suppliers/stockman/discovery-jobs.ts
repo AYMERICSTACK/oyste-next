@@ -1,6 +1,6 @@
 import { selectBestStockmanOccurrence } from "./occurrence-selection";
 import { createHash, randomUUID } from "node:crypto";
-import type { Prisma } from "@/generated/prisma/client";
+import { Prisma } from "@/generated/prisma/client";
 import { prisma } from "@/lib/db/prisma";
 import { scanStockmanDiscoveryBatch, type StockmanCatalogScanDiagnostics, type StockmanDiscoveredReference, type StockmanDiscoveryBatchNode } from "./catalog-scanner";
 import { createStockmanEquivalenceMatcher, type StockmanMatchCandidate } from "./equivalence-engine";
@@ -12,6 +12,8 @@ import { stockmanPartialReasons } from "./scan-completeness";
 import type { StockmanCatalogDiscovery, StockmanCatalogMatch, StockmanDiscoveryJobProgress, StockmanDiscoveryJobStatus } from "./types";
 
 import { isInStockmanCommercialScope, normalizeStockmanCommercialExclusions, resolveStockmanCommercialScope } from "./commercial-scope";
+import { allowsStockmanScheduledRead, readStockmanSyncControl } from "./sync-control";
+import { inspectStockmanSessionPersistence } from "./session-store";
 
 type ScanOptions = {
   seedUrl?: string;
@@ -51,6 +53,7 @@ type DurableDiagnostics = {
     maxConsecutiveWithoutProduct: number;
   };
   circuitBreaker?: StockmanCircuitBreakerState;
+  sessionBlockedAt?: string;
 };
 const LEASE_MS = 70_000;
 const MAX_ATTEMPTS = 3;
@@ -335,12 +338,25 @@ async function persistCrawlResult(
   item: Awaited<ReturnType<typeof claim>>[number],
   result: Awaited<ReturnType<typeof scanStockmanDiscoveryBatch>>[number],
   probe: boolean,
+  sessionVersion: string,
 ) {
   return prisma.$transaction(async (tx) => {
     const db = tx as unknown as typeof prisma;
     await fenceLease(jobId, owner, leaseVersion, true, db);
     const current = await db.stockmanDiscoveryJob.findUniqueOrThrow({ where: { id: jobId }, select: { diagnostics: true } });
     let diagnostics = { ...baseDiagnostics(), ...json(current.diagnostics, baseDiagnostics()) };
+    if (!result.ok && cap.commercialScope && /session revendeur inactive|session stockman introuvable|session stockman a expiré|authentification refusée/i.test(result.error ?? "")) {
+      await db.stockmanDiscoveryQueueItem.updateMany({
+        where: { id: item.id, leaseOwner: owner, claimVersion: leaseVersion },
+        data: { state: "PENDING", attempts: { decrement: 1 }, leaseOwner: null, leaseExpiresAt: null, claimVersion: null },
+      });
+      await db.stockmanDiscoveryJob.update({
+        where: { id: jobId },
+        data: { diagnostics: { ...diagnostics, sessionBlockedAt: sessionVersion } as unknown as Prisma.InputJsonValue,
+          error: "Session revendeur à renouveler. Les lectures terminées sont conservées." },
+      });
+      return true;
+    }
     if (result.ok && cap.commercialScope && !isInStockmanCommercialScope(result.finalUrl, cap.commercialScope)) {
       result = { ...result, ok: false, error: "Redirection hors du périmètre commercial sélectionné." };
     }
@@ -483,11 +499,12 @@ async function crawlBatch(jobId: string, owner: string, leaseVersion: number, ph
   // One browser/context is reused for the bounded mixed batch. The callback
   // checkpoints every node before the next navigation starts.
   const processedNodeIds = new Set<string>();
+  const sessionVersion = cap.commercialScope ? (await inspectStockmanSessionPersistence()).validatedAt ?? nowIso() : nowIso();
   try {
     await scanStockmanDiscoveryBatch(nodes, async (result) => {
       const item = items.find((candidate) => candidate.id === result.nodeId);
       if (!item) throw new Error(`Nœud Stockman réclamé introuvable : ${result.nodeId}`);
-      const stop = await persistCrawlResult(jobId, owner, leaseVersion, cap, item, result, probe);
+      const stop = await persistCrawlResult(jobId, owner, leaseVersion, cap, item, result, probe, sessionVersion);
       processedNodeIds.add(item.id);
       return stop ? "stop" : undefined;
     });
@@ -777,8 +794,16 @@ async function reconcile(jobId: string, owner: string, leaseVersion: number) {
 }
 
 export async function runNextStockmanDiscoveryBatch(jobId?: string) {
-  const selected = jobId ? await prisma.stockmanDiscoveryJob.findUnique({ where: { id: jobId } }) : await prisma.stockmanDiscoveryJob.findFirst({ where: { status: { in: ["QUEUED", "RUNNING", "CANCEL_REQUESTED"] } }, orderBy: { updatedAt: "asc" } });
+  const canRunScheduled = allowsStockmanScheduledRead((await readStockmanSyncControl()).mode);
+  const selected = jobId ? await prisma.stockmanDiscoveryJob.findUnique({ where: { id: jobId } }) : await prisma.stockmanDiscoveryJob.findFirst({
+    where: { status: { in: ["QUEUED", "RUNNING", "CANCEL_REQUESTED"] }, ...(!canRunScheduled ? {
+      OR: [{ status: "CANCEL_REQUESTED" }, { options: { path: ["scheduledCommercialRead"], equals: Prisma.DbNull } },
+        { options: { path: ["scheduledCommercialRead"], equals: false } }],
+    } : {}) },
+    orderBy: { updatedAt: "asc" },
+  });
   if (!selected || !["QUEUED", "RUNNING", "CANCEL_REQUESTED"].includes(selected.status)) return false;
+  if (selected.status !== "CANCEL_REQUESTED" && limits(selected.options).scheduledCommercialRead && !canRunScheduled) return false;
   const owner = randomUUID();
   const leaseVersion = await acquire(selected.id, owner);
   if (leaseVersion === null) return false;
@@ -796,6 +821,15 @@ export async function runNextStockmanDiscoveryBatch(jobId?: string) {
     }
 
     const durable = { ...baseDiagnostics(), ...json(job.diagnostics, baseDiagnostics()) };
+    if (durable.sessionBlockedAt) {
+      const session = await inspectStockmanSessionPersistence();
+      if (!session.decryptOk || !session.validatedAt || Date.parse(session.validatedAt) <= Date.parse(durable.sessionBlockedAt)) return false;
+      delete durable.sessionBlockedAt;
+      await prisma.stockmanDiscoveryJob.updateMany({
+        where: { id: job.id, leaseOwner: owner, leaseVersion },
+        data: { diagnostics: durable as unknown as Prisma.InputJsonValue, error: null },
+      });
+    }
     if (isStockmanCircuitCoolingDown(durable.circuitBreaker)) {
       await updateProgress(job.id, job.phase, owner, leaseVersion);
       return false;

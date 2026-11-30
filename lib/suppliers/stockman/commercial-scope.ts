@@ -3,6 +3,7 @@ import config from "./commercial-categories.json";
 export const stockmanCommercialCategories = config;
 export const defaultStockmanCommercialScope = config.map(({ id }) => id);
 const sourceHost = "www.stockman.fr";
+const excludedWorkshopBranches = new Set(["179", "180"]);
 
 export function stockmanCommercialLocation(value: string) {
   try {
@@ -21,12 +22,16 @@ export function stockmanCommercialLocation(value: string) {
 }
 
 export function resolveStockmanCommercialScope(values: readonly string[]) {
-  const requested = [...new Set(values)].sort();
+  const workshop = config.find(item => item.id === "9");
+  const allowedWorkshop = workshop?.subcategories.filter(item => !excludedWorkshopBranches.has(item.id))
+    .map(item => `9:${item.id}`) ?? [];
+  const requested = [...new Set(values.flatMap(value => value === "9" ? allowedWorkshop : [value]))].sort();
   if (!requested.length) throw new Error("Sélectionnez au moins une catégorie STOCKMAN.");
   const sources = new Set<string>();
   const keys: string[] = [];
   for (const key of requested) {
     const [id, subcategory] = key.split(":");
+    if (id === "9" && excludedWorkshopBranches.has(subcategory)) throw new Error("Branche exclue du périmètre commercial STOCKMAN.");
     const category = config.find((item) => item.id === id);
     const branch = subcategory === undefined ? category : category?.subcategories.find((item) => item.id === subcategory);
     if (!branch || key !== (subcategory === undefined ? id : id + ":" + subcategory)) throw new Error("Périmètre STOCKMAN inconnu.");
@@ -44,6 +49,7 @@ export function isInStockmanCommercialScope(value: string, keys: readonly string
   const location = stockmanCommercialLocation(value);
   if (!location) return false;
   const { category, subcategory } = location;
+  if (category.id === "9" && subcategory !== undefined && excludedWorkshopBranches.has(subcategory)) return false;
   return keys.includes(category.id) || (subcategory !== undefined && keys.includes(category.id + ":" + subcategory));
 }
 

@@ -5,6 +5,7 @@ import { planStockmanCommercialUpdate, type StockmanSyncCandidate } from "./comm
 import { stockmanSource } from "./order-policy";
 import { parseSharedStockmanScope, stockmanCommercialSetting } from "./shared-commercial-scope";
 import { readStockmanReplacementHolds } from "./reference-replacements";
+import { readStockmanSyncControl } from "./sync-control";
 
 export const stockmanSyncHistoryType = "StockmanCommercialSync";
 const batchAction = "STOCKMAN_COMMERCIAL_SYNC_BATCH";
@@ -22,12 +23,18 @@ export async function applyNextScheduledStockmanSync(now = new Date()) {
   return prisma.$transaction(async tx => {
     const [lock] = await tx.$queryRaw<Array<{ locked: boolean }>>`SELECT pg_try_advisory_xact_lock(193701, 4) AS locked`;
     if (!lock?.locked) return false;
+    const control = await readStockmanSyncControl(tx);
+    if (control.mode !== "APPLY" || !control.since) return false;
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(193701, 7)`;
+    const replacementHolds = await readStockmanReplacementHolds(tx);
+    if (replacementHolds.size < 38) return false;
 
     const configured = await tx.siteSetting.findUnique({ where: { key: stockmanCommercialSetting }, select: { value: true } });
     if (!configured) return false;
     const { keys, exclusions } = parseSharedStockmanScope(configured.value);
     const job = await tx.stockmanDiscoveryJob.findFirst({ where: {
       status: { in: ["COMPLETE", "PARTIAL", "FAILED", "CANCELLED"] },
+      createdAt: { gte: control.since },
       finishedAt: { gte: new Date(now.getTime() - 24 * 60 * 60 * 1000), lte: now },
       AND: [
         { options: { path: ["scheduledCommercialRead"], equals: true } },
@@ -57,12 +64,11 @@ export async function applyNextScheduledStockmanSync(now = new Date()) {
     const batch = references.slice(start, start + batchSize);
     const entries = [];
     if (batch.length) {
-      const replacementHolds = await readStockmanReplacementHolds(tx);
       const identities = { OR: [{ supplierCode: { in: batch, mode: "insensitive" as const } }, { code: { in: batch, mode: "insensitive" as const } }] };
       const [rows, variants, parents, sales, saved] = await Promise.all([
         tx.stockmanDiscoveryResult.findMany({ where: { jobId: job.id, reference: { in: batch } }, select: { reference: true, sourceUrl: true, relationType: true, payload: true },
           orderBy: [{ reference: "asc" }, { sourceUrl: "asc" }, { relationType: "asc" }] }),
-        tx.productVariant.findMany({ where: { ...identities, product: { supplier } }, select: { ...selection, productId: true, product: { select: { shippingMode: true } } } }),
+        tx.productVariant.findMany({ where: { ...identities, product: { supplier } }, select: { ...selection, productId: true, product: { select: selection } } }),
         tx.product.findMany({ where: { ...identities, supplier }, select: { ...selection, _count: { select: { variants: true } } } }),
         tx.$queryRaw<Array<{ reference: string; priceHt: Prisma.Decimal }>>`SELECT reference, "priceHt" FROM "StockmanSalePrice" WHERE reference IN (${Prisma.join(batch)})`,
         tx.stockmanCatalogReference.findMany({ where: { reference: { in: batch } }, select: { reference: true, isActive: true } }),
@@ -80,6 +86,11 @@ export async function applyNextScheduledStockmanSync(now = new Date()) {
       const active = new Map(saved.map(row => [row.reference, row.isActive]));
       const changedParents = new Set<string>();
       const matches = (row: { code: string; supplierCode: string | null }) => (code(row.supplierCode) || code(row.code));
+      const held = (row: { code: string; supplierCode: string | null; sourceData: unknown }) => {
+        const linked = stockmanSource(row.sourceData).reference;
+        return [row.code, row.supplierCode, typeof linked === "string" ? linked : null]
+          .some(value => value !== null && replacementHolds.has(code(value)!));
+      };
       for (const reference of batch) {
         if (replacementHolds.has(reference)) {
           entries.push({ reference, outcome: "REMPLACEMENT_FOURNISSEUR_A_VERIFIER" });
@@ -90,6 +101,10 @@ export async function applyNextScheduledStockmanSync(now = new Date()) {
         const variant = v.length === 1 && p.every(parent => parent.id === v[0].productId) ? v[0] : undefined;
         const parent = v.length === 0 && p.length === 1 && p[0]._count.variants === 0 ? p[0] : undefined;
         const target = variant ?? parent;
+        if ((target && held(target)) || (variant && held(variant.product))) {
+          entries.push({ reference, outcome: "REMPLACEMENT_FOURNISSEUR_A_VERIFIER" });
+          continue;
+        }
         const observations = scanRows.get(reference) ?? [];
         const rawSale = salePrices.get(reference);
         const plan = planStockmanCommercialUpdate({ reference, observations, sourceData: target?.sourceData,
@@ -115,15 +130,17 @@ export async function applyNextScheduledStockmanSync(now = new Date()) {
           before, beforeAbsent: Object.keys(plan.fields).filter(key => !Object.hasOwn(old, key)), after: plan.fields, previousStock: target.stock, nextStock: plan.stock ?? target.stock, anomalies: plan.anomalies, margin: plan.margin });
       }
       for (const parentId of changedParents) {
-        const children = await tx.productVariant.findMany({ where: { productId: parentId }, select: { stock: true, sourceData: true } });
-        const stock = children.reduce((sum, row) => sum + (stockmanSource(row.sourceData).stockOnRequest === true ? 0 : row.stock), 0);
+        const children = await tx.productVariant.findMany({ where: { productId: parentId }, select: selection });
+        const stock = children.reduce((sum, row) => sum + (held(row) || stockmanSource(row.sourceData).stockOnRequest === true ? 0 : row.stock), 0);
         if (stock > 2_147_483_647) {
           entries.push({ targetId: parentId, targetType: "product", outcome: "STOCK_PARENT_INCOHERENT" });
           continue;
         }
-        const parentBefore = await tx.product.findUniqueOrThrow({ where: { id: parentId }, select: { stock: true } });
+        const parentBefore = await tx.product.findUniqueOrThrow({ where: { id: parentId }, select: selection });
+        if (held(parentBefore)) continue;
         if (parentBefore.stock !== stock) {
-          await tx.product.update({ where: { id: parentId }, data: { stock } });
+          const updated = await tx.product.updateMany({ where: { id: parentId, updatedAt: parentBefore.updatedAt }, data: { stock } });
+          if (updated.count !== 1) throw new Error("Le parent STOCKMAN a changé pendant la synchronisation.");
           entries.push({ targetId: parentId, targetType: "product", outcome: "STOCK_PARENT_RECALCULE", previousStock: parentBefore.stock, nextStock: stock });
         }
       }
@@ -135,5 +152,5 @@ export async function applyNextScheduledStockmanSync(now = new Date()) {
         result: verified && references.length ? "CONTROLE" : "RELEVE_INCOMPLET_OU_VIDE", entries } as Prisma.InputJsonValue,
     } });
     return true;
-  }, { isolationLevel: "Serializable", maxWait: 2_000, timeout: 20_000 });
+  }, { isolationLevel: "ReadCommitted", maxWait: 2_000, timeout: 20_000 });
 }

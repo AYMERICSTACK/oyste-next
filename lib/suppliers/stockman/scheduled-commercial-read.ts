@@ -1,13 +1,14 @@
 import { prisma } from "@/lib/db/prisma";
 import { startStockmanDiscoveryJob, StockmanDiscoveryConflict } from "./discovery-jobs";
 import { getSharedStockmanScope } from "./shared-commercial-scope";
+import { allowsStockmanScheduledRead, readStockmanSyncControl } from "./sync-control";
 
 const day = 24 * 60 * 60 * 1000;
 const scopedAuditInterval = 7 * day;
 
 export async function startDueStockmanCommercialRead(now = new Date()) {
-  if (process.env.STOCKMAN_SCHEDULED_COMMERCIAL_READS !== "true") return false;
-  if (process.env.VERCEL_ENV === "production" && process.env.STOCKMAN_SCHEDULED_COMMERCIAL_SYNC !== "true") return false;
+  const control = await readStockmanSyncControl();
+  if (!allowsStockmanScheduledRead(control.mode) || !control.since) return false;
   const scope = await getSharedStockmanScope();
   if (!scope) return false;
   const filters = [
@@ -16,7 +17,7 @@ export async function startDueStockmanCommercialRead(now = new Date()) {
     { options: { path: ["excludedReferences"], equals: scope.exclusions } },
   ];
   const lastRead = await prisma.stockmanDiscoveryJob.findFirst({
-    where: { AND: filters, createdAt: { gte: new Date(now.getTime() - day) } },
+    where: { AND: filters, createdAt: { gte: new Date(Math.max(control.since.getTime(), now.getTime() - day)) } },
     select: { id: true },
   });
   if (lastRead) return false;

@@ -1,4 +1,4 @@
-import { hasStockmanPriceHold, isHistoricalStockmanShipping, isBlockedStockmanReference, isStockmanSupplier, stockmanShippingMode } from "@/lib/suppliers/stockman/order-policy";
+import { collectiveStockmanRequiresQuote, isCollectiveStockmanImport, hasStockmanPriceHold, isHistoricalStockmanShipping, isBlockedStockmanReference, isStockmanSupplier, stockmanShippingMode } from "@/lib/suppliers/stockman/order-policy";
 
 import "server-only";
 import { getStockmanNeonPrices } from "@/lib/catalogue/stockman-neon-prices";
@@ -179,6 +179,10 @@ export async function resolveSecureCheckoutItems(
           `La référence ${code} n’est plus disponible à la commande.`,
         );
       }
+      if ((isCollectiveStockmanImport(variant.sourceData) || isCollectiveStockmanImport(product.sourceData)) &&
+          collectiveStockmanRequiresQuote(variant.sourceData, variant.shippingMode ?? product.shippingMode, item.quantity)) {
+        throw new Error(`La référence ${code} est disponible uniquement sur devis.`);
+      }
 
       // V246 : une variante masquée dans le BO
       // ne doit pas pouvoir être commandée directement.
@@ -268,6 +272,9 @@ export async function resolveSecureCheckoutItems(
       result.push(item); continue;
     }
     await assertStockmanOrderable(product.supplier?.name, product.supplierCode || product.code, product.sourceData, product.shippingMode, product.code);
+    if (isCollectiveStockmanImport(product.sourceData) && collectiveStockmanRequiresQuote(product.sourceData, product.shippingMode, item.quantity)) {
+      throw new Error(`La référence ${code} est disponible uniquement sur devis.`);
+    }
     const childCount = await prisma.productVariant.count({ where: { productId: product.id } });
     if (childCount > 0) throw new Error("Sélectionnez une référence variante disponible.");
     result.push({
