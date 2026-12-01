@@ -13,7 +13,7 @@ import { groupDecision, planGlobal, type Evidence, type Inventory, type RecordRo
 import { createDraftGroup, IMPORT_INCLUDE } from "./writer";
 import { getStockmanCommercialFamily } from "../client";
 import { classifyStockmanProductReadError } from "../product-read-error";
-import { configuredStockmanSelection, selectApprovedStockmanGroups } from "./approved-selection";
+import { configuredStockmanSelection, selectApprovedStockmanGroups, type ApprovedStockmanSelection } from "./approved-selection";
 import { auditStockmanMargin } from "../margin-audit";
 import { readStockmanReplacementHolds } from "../reference-replacements";
 export const hash=(value:unknown)=>createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -175,12 +175,16 @@ export async function startRun(actorId?: string) {
 }
 
 async function lock(tx:Prisma.TransactionClient){await tx.$executeRawUnsafe("SET LOCAL lock_timeout = '5s'");await tx.$executeRawUnsafe('LOCK TABLE "Product", "ProductVariant", "StockmanImportDraft", "Supplier", "Category", "StockmanCatalogReference", "StockmanSalePrice", "AuditLog" IN SHARE ROW EXCLUSIVE MODE');}
-export async function stepRun(runId:string,actorId?:string){await enabled();return prisma.$transaction(async tx=>{
+export async function stepRun(runId:string,actorId?:string,fromAdmin=false){if(!fromAdmin)await enabled();return prisma.$transaction(async tx=>{
+ if(fromAdmin && process.env.STOCKMAN_ADMIN_BATCHES_ENABLED!=="true") throw new ResolutionError("COMMERCIAL_WRITES_DISABLED","Les lots depuis le back-office sont désactivés.",423);
+ await tx.$executeRawUnsafe("SELECT pg_advisory_xact_lock(193701, 7)");
  await lock(tx);const audits=await tx.auditLog.findMany({where:{action:"STOCKMAN_V297_RUN",entityId:runId}});if(audits.length!==1)throw Error("Lot introuvable.");
- const job=audits[0].metadata as unknown as {scopeVersion?:string;groups:Group[];expectedPrices?:Record<string,number|null>|null};if(!job.expectedPrices||job.scopeVersion!==SCOPE_VERSION)throw Error("Ancien lot hors périmètre : préparer un nouveau lot sélectionné.");const events=await tx.auditLog.findMany({where:{entityId:runId,action:{in:["STOCKMAN_V297_CREATED","STOCKMAN_V297_BLOCKED","STOCKMAN_V297_ROLLED_BACK"]}}});
+ const job=audits[0].metadata as unknown as {scopeVersion?:string;groups:Group[];expectedPrices?:Record<string,number|null>|null;adminApproval?:{selection:ApprovedStockmanSelection;expiresAt:string}};
+ if(fromAdmin && (!job.adminApproval || Date.parse(job.adminApproval.expiresAt)<=Date.now() || (await readStockmanReplacementHolds(tx)).size<38)) throw new ResolutionError("COMMERCIAL_WRITES_DISABLED","L’autorisation de ce lot doit être renouvelée.",423);
+ if(!job.expectedPrices||job.scopeVersion!==SCOPE_VERSION)throw Error("Ancien lot hors périmètre : préparer un nouveau lot sélectionné.");const events=await tx.auditLog.findMany({where:{entityId:runId,action:{in:["STOCKMAN_V297_CREATED","STOCKMAN_V297_BLOCKED","STOCKMAN_V297_ROLLED_BACK"]}}});
  if(events.some(e=>e.action==="STOCKMAN_V297_ROLLED_BACK"))throw Error("Lot en retour arrière : nouvelles créations interdites.");
  const done=new Set(events.map(e=>(e.metadata as {groupKey:string}).groupKey));const group=job.groups.find(g=>!done.has(g.key));if(!group)return {done:true};
- const {accepted}=selectApprovedStockmanGroups([group],configuredStockmanSelection());
+ const {accepted}=selectApprovedStockmanGroups([group],fromAdmin?job.adminApproval!.selection:configuredStockmanSelection());
  if(!accepted.length)throw new ResolutionError("APPROVED_FAMILY_CHANGED", "Cette famille ne figure plus dans le lot autorisé.", 409);
  const selected=new Set((await catalogue()).map(r=>r.reference));if(group.products.some(p=>!selected.has(p.reference)))throw Error("Référence hors périmètre sélectionné.");
  const inv=await inventory(tx);inv.evidence=group.key==="BC"?[]:[{name:group.name,familyCode:group.key,verifiedAt:group.verifiedAt||"",products:group.products,approvedCategoryId:group.categoryResolution?.method==="APPROVED_CAPTURED_CATEGORY"?group.categoryId:undefined}];

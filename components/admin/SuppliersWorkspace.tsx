@@ -28,6 +28,8 @@ import StockmanConnectorCard from "@/components/admin/StockmanConnectorCard";
 import StockmanBulkSyncCard from "@/components/admin/StockmanBulkSyncCard";
 import StockmanCatalogDiscoveryCard from "@/components/admin/StockmanCatalogDiscoveryCard";
 import StockmanGlobalImportCard from "@/components/admin/StockmanGlobalImportCard";
+import StockmanAdminBatchCard from "@/components/admin/StockmanAdminBatchCard";
+import StockmanDraftEnrichmentCard from "@/components/admin/StockmanDraftEnrichmentCard";
 import StockmanImportDraftReviewCard from "@/components/admin/StockmanImportDraftReviewCard";
 import SupplierPricingManager from "@/components/admin/SupplierPricingManager";
 import StockmanPublicationAuditCard from "@/components/admin/StockmanPublicationAuditCard";
@@ -397,6 +399,8 @@ export default function SuppliersWorkspace({
           <div className="space-y-5">
             <StockmanCatalogDiscoveryCard enabled={stockmanStatus.configured} />
             <StockmanGlobalImportCard />
+            <StockmanAdminBatchCard />
+            <StockmanDraftEnrichmentCard />
             <StockmanImportDraftReviewCard />
           </div>
         ) : null}
